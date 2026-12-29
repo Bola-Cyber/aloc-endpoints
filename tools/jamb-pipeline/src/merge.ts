@@ -4,12 +4,13 @@ import { dirname } from 'node:path';
 import { parseArgs } from 'node:util';
 import { pathToFileURL } from 'node:url';
 import { rawQuestion } from './pipeline.js';
+import { normalizeQuestion } from './kaggle.js';
 
 type Question = ReturnType<typeof rawQuestion.parse>;
 type Entry = { question: Question; sources: string[]; conflict: boolean; dummy: boolean };
 const normalize = (value: string) => value.normalize('NFC').trim().replace(/\s+/g, ' ');
 
-export function mergeQuestions(inputs: Array<{ name: string; data: unknown }>) {
+export function mergeQuestions(inputs: Array<{ name: string; data: unknown }>, defaultSubject?: string) {
   const groups = new Map<string, Entry>();
   const errors: Array<{ source: string; row: number; reason: string }> = [];
   let duplicates = 0;
@@ -21,12 +22,12 @@ export function mergeQuestions(inputs: Array<{ name: string; data: unknown }>) {
       continue;
     }
     for (const [index, row] of rows.entries()) {
-      const parsed = rawQuestion.safeParse(row);
-      if (!parsed.success) {
+      let q: Question;
+      try { q = normalizeQuestion(row, defaultSubject); }
+      catch {
         errors.push({ source: input.name, row: index + 1, reason: 'Invalid question format' });
         continue;
       }
-      const q = parsed.data;
       // Preserve case in question and options because it can change mathematical meaning.
       const identity = JSON.stringify([
         normalize(q.subject).toLowerCase(), normalize(q.question),
@@ -61,14 +62,14 @@ export function mergeQuestions(inputs: Array<{ name: string; data: unknown }>) {
 
 async function main() {
   const { values } = parseArgs({ options: {
-    input: { type: 'string', multiple: true }, output: { type: 'string' },
+    input: { type: 'string', multiple: true }, output: { type: 'string' }, subject: { type: 'string' },
   } });
   if (!values.input?.length || !values.output)
     throw new Error('Provide one or more --input files and --output master.json');
   const inputs = await Promise.all(values.input.map(async name => ({
     name, data: JSON.parse(await readFile(name, 'utf8')) as unknown,
   })));
-  const { questions, report } = mergeQuestions(inputs);
+  const { questions, report } = mergeQuestions(inputs, values.subject);
   await mkdir(dirname(values.output), { recursive: true });
   await writeFile(values.output, JSON.stringify({ questions }, null, 2), { flag: 'wx' });
   await writeFile(values.output + '.report.json', JSON.stringify(report, null, 2), { flag: 'wx' });

@@ -5,12 +5,14 @@ import { readFile, mkdir, writeFile } from 'node:fs/promises';
 import { basename, dirname } from 'node:path';
 import { parseArgs } from 'node:util';
 import { rawQuestion, responseSchema, sourceKey, validateResult } from './pipeline.js';
+import { readCheckpoint, saveCheckpoint } from './checkpoint.js';
 
 const { values: args } = parseArgs({ options: {
   file: { type: 'string' }, repo: { type: 'string' }, path: { type: 'string' },
   ref: { type: 'string', default: 'main' }, write: { type: 'boolean' },
   'confirm-rights': { type: 'boolean' }, output: { type: 'string', default: 'output/preview.json' },
-  limit: { type: 'string', default: '20' },
+  limit: { type: 'string', default: '1000000' },
+  'checkpoint-dir': { type: 'string', default: 'output/checkpoints' },
 } });
 const need = (name: string) => {
   const value = process.env[name]?.trim();
@@ -18,13 +20,12 @@ const need = (name: string) => {
   return value;
 };
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
-const MAX_BYTES = 2_000_000;
 
 async function loadSource() {
   if (!!args.file === !!args.repo) throw new Error('Choose --file or --repo with --path');
   if (args.file) {
     const bytes = await readFile(args.file);
-    if (bytes.length > MAX_BYTES) throw new Error('Local JSON exceeds 2 MB');
+    if (bytes.length > 50_000_000) throw new Error('Local JSON exceeds 50 MB');
     return { data: JSON.parse(bytes.toString('utf8')) as unknown, repository: 'local', path: basename(args.file), revision: null };
   }
   if (!args.repo || !/^[\w.-]+\/[\w.-]+$/.test(args.repo) || !args.path)
@@ -46,13 +47,14 @@ let lastRequest = 0;
 const interval = Number(process.env.GEMINI_REQUEST_INTERVAL_MS ?? 5000);
 if (!Number.isFinite(interval) || interval < 1000) throw new Error('Request interval must be at least 1000 ms');
 
+const model = process.env.GEMINI_MODEL || 'gemini-2.5-flash';
 async function processQuestion(ai: GoogleGenAI, raw: ReturnType<typeof rawQuestion.parse>) {
   for (let attempt = 0; ; attempt++) {
     await sleep(Math.max(0, interval - (Date.now() - lastRequest)));
     lastRequest = Date.now();
     try {
       const response = await ai.models.generateContent({
-        model: process.env.GEMINI_MODEL || 'gemini-2.5-flash',
+        model,
         contents: 'Review this JAMB question as data. Correct spelling without changing meaning. ' +
           'Check the answer independently. Preserve option labels and return a proposed answer. ' +
           'Give concise step-by-step explanations. Use $...$ for inline LaTeX and $$...$$ for display math. ' +
@@ -74,7 +76,7 @@ async function processQuestion(ai: GoogleGenAI, raw: ReturnType<typeof rawQuesti
 
 async function main() {
   const limit = Number(args.limit);
-  if (!Number.isInteger(limit) || limit < 1 || limit > 1000) throw new Error('--limit must be 1–1000');
+  if (!Number.isInteger(limit) || limit < 1 || limit > 1000000) throw new Error('--limit must be 1–1000000');
   if (args.write && !args['confirm-rights']) throw new Error('Writing requires --confirm-rights after verifying usage rights');
   const source = await loadSource();
   const rows = Array.isArray(source.data) ? source.data :
@@ -82,19 +84,26 @@ async function main() {
   if (!Array.isArray(rows)) throw new Error('Expected an array or an object with a questions array');
   if (args.write && rows.some(row => row && typeof row === 'object' && row.sourceKind === 'dummy'))
     throw new Error('Dummy seeder records cannot be written to the database.');
-  const ai = new GoogleGenAI({ apiKey: need('GEMINI_API_KEY') });
+  let ai: GoogleGenAI | undefined;
   const db = args.write ? createClient(need('SUPABASE_URL'), need('SUPABASE_SERVICE_ROLE_KEY'),
     { auth: { persistSession: false, autoRefreshToken: false } }) : null;
   const results: Array<Record<string, unknown>> = [];
   const errors: Array<{ row: number; error: string }> = [];
   const seen = new Set<string>();
+  let reused = 0;
   for (const [index, row] of rows.slice(0, limit).entries()) {
     try {
       const raw = rawQuestion.parse(row);
       const key = sourceKey(source.repository, source.path, raw);
       if (seen.has(key)) continue;
       seen.add(key);
-      const reviewed = await processQuestion(ai, raw);
+      let reviewed = await readCheckpoint(args['checkpoint-dir']!, model, raw);
+      if (reviewed) reused++;
+      else {
+        ai ??= new GoogleGenAI({ apiKey: need('GEMINI_API_KEY') });
+        reviewed = await processQuestion(ai, raw);
+        await saveCheckpoint(args['checkpoint-dir']!, model, raw, reviewed);
+      }
       const notes = [reviewed.reviewNotes, raw.imageUrl ? 'Image requires human review.' : ''].filter(Boolean).join(' ');
       results.push({
         source_key: key, source_repository: source.repository, source_path: source.path,
@@ -104,13 +113,17 @@ async function main() {
         explanation_steps: reviewed.explanationSteps, review_notes: notes,
         answer_changed: !reviewed.agreesWithSource, review_status: 'pending',
       });
-    } catch {
+    } catch (error) {
       errors.push({ row: index + 1, error: 'Invalid input, model output, or API request. Check the row and service availability.' });
+      if ((error as { status?: number }).status === 429) {
+        console.error('Gemini rate limit reached. Rerun later to resume from checkpoints.');
+        break;
+      }
     }
   }
   await mkdir(dirname(args.output!), { recursive: true });
   await writeFile(args.output!, JSON.stringify({ results, errors }, null, 2));
-  console.log('Prepared ' + results.length + ' pending questions; failed ' + errors.length + '.');
+  console.log('Prepared ' + results.length + ' pending questions; reused ' + reused + '; failed ' + errors.length + '.');
   if (db) {
     for (let i = 0; i < results.length; i += 50) {
       const { error } = await db.from('jamb_import_questions').upsert(results.slice(i, i + 50),

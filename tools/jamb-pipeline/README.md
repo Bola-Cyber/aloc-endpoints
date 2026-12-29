@@ -7,11 +7,19 @@ Run from tools/jamb-pipeline after installing dependencies.
     npm run merge -- --input data/biology.json --input data/more-biology.json --output output/master.json
     npm start -- --file output/master.json --output output/review-preview.json
 
+For Kaggle files without a subject column, supply the subject explicitly.
+
+    npm run merge -- --input data/biology.json --input data/biology-2.json --subject Biology --output output/master.json
+
+The normalizer accepts common column names such as Question, Option A, Answer and ExamYear. Answers can be A–E or an exact, unique option text. Unsupported formats are reported for manual conversion. Extract the JSON files from the Kaggle download first. Check the dataset licence and source provenance before using it.
+
 The merge reads local files only. It removes exact duplicates after whitespace normalization, using subject, question, option labels and image URL. It preserves case in maths. Reordered options and paraphrases are not automatically merged.
 
 The accompanying master.json.report.json lists source locations, invalid rows and conflicting answers. Conflicts are excluded from the master for review. The command exits with a nonzero code when conflicts or invalid rows exist. Output files must not already exist.
 
-Gemini still receives one request per unique question during processing. Its answers are suggestions requiring review. After confirming usage rights and creating the staging table, the following processes the master again and inserts pending results.
+Gemini receives one request per uncached unique question. Validated results are saved individually under output/checkpoints. Rerun the same command after an interruption to reuse them. Changing the question or model creates a new checkpoint. Use --checkpoint-dir to change its location. A persistent rate-limit error stops processing so you can resume later.
+
+Gemini's answers require review. After confirming usage rights and creating the staging table, the following reuses checkpoints and inserts pending results.
 
     npm start -- --file output/master.json --write --confirm-rights
 
@@ -53,7 +61,7 @@ Use a JSON array or an object containing a questions array. Each row needs quest
     npm start -- --file sample.json --output output/preview.json
     npm start -- --repo owner/repository --path data/questions.json --ref main --limit 10
 
-Replace owner/repository and the path with a real public repository and file you have permission to use. GitHub files are limited to 1 MB; local files to 2 MB. A ref can be a commit SHA for reproducible imports. The default limit is 20. Each question makes one Gemini request, spaced by GEMINI_REQUEST_INTERVAL_MS, with retries for transient service errors.
+Replace owner/repository and the path with a real public repository and file you have permission to use. GitHub files are limited to 1 MB; local files to 50 MB. A ref can be a commit SHA for reproducible imports. Use --limit 20 for a small trial. Gemini requests are spaced by GEMINI_REQUEST_INTERVAL_MS, with retries for transient service errors. Set the interval to fit your actual project quota. Daily quotas can still be exhausted.
 
 The preview contains results and row errors. Gemini proposes changes and can be wrong. Questions with images need human review because the script does not send the image to Gemini. Review the original and proposed answer, wording and math before publication.
 
