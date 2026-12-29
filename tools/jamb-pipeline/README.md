@@ -1,5 +1,20 @@
 # JAMB question import pipeline
 
+## Merge local question files
+
+Run from tools/jamb-pipeline after installing dependencies.
+
+    npm run merge -- --input data/biology.json --input data/more-biology.json --output output/master.json
+    npm start -- --file output/master.json --output output/review-preview.json
+
+The merge reads local files only. It removes exact duplicates after whitespace normalization, using subject, question, option labels and image URL. It preserves case in maths. Reordered options and paraphrases are not automatically merged.
+
+The accompanying master.json.report.json lists source locations, invalid rows and conflicting answers. Conflicts are excluded from the master for review. The command exits with a nonzero code when conflicts or invalid rows exist. Output files must not already exist.
+
+Gemini still receives one request per unique question during processing. Its answers are suggestions requiring review. After confirming usage rights and creating the staging table, the following processes the master again and inserts pending results.
+
+    npm start -- --file output/master.json --write --confirm-rights
+
 ## ALOC fork demo
 
 The repository's LoadDummyQuestions.php is a demonstration seeder. Its entries repeat across subjects and contain incomplete text. They are not a verified JAMB question bank.
